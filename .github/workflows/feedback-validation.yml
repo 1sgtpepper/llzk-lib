@@ -1,41 +1,21 @@
-name: Feedback validation
+name: Header boundary validation
 on:
   push:
     branches: [codex/feedback-validation-llzk765-20261210]
 permissions:
   contents: read
 jobs:
-  validate:
+  verify:
     if: github.repository == '1sgtpepper/llzk-lib' && github.ref == 'refs/heads/codex/feedback-validation-llzk765-20261210'
     runs-on: ubuntu-24.04
-    timeout-minutes: 180
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: GCC ASan UBSan
-            target: '.#debugGCC'
-          - name: Clang ASan UBSan coverage
-            target: '.#debugClangCov'
-          - name: Documentation
-            target: '.#docs'
-          - name: Release install
-            target: '.#checks.x86_64-linux.llzk-installcheck-release'
-          - name: Debug install
-            target: '.#checks.x86_64-linux.llzk-installcheck-debug'
-          - name: Python install
-            target: '.#checks.x86_64-linux.llzk-installcheck-python'
-    name: '${{ matrix.name }}'
+    timeout-minutes: 60
     steps:
-      - name: Checkout exact candidate
-        uses: actions/checkout@v6
+      - uses: actions/checkout@v6
         with:
-          ref: 5407434fd35f3bb955a95243b81f5d75acc1fe6e
+          ref: 0d2e2d0099ebef90c90cfdad5bcff132bb4292bc
           persist-credentials: false
       - name: Verify candidate
-        run: |
-          test "$(git rev-parse HEAD)" = 5407434fd35f3bb955a95243b81f5d75acc1fe6e
-          test -z "$(git status --porcelain)"
+        run: test "$(git rev-parse HEAD)" = 0d2e2d0099ebef90c90cfdad5bcff132bb4292bc
       - uses: cachix/install-nix-action@v31
         with:
           install_url: https://releases.nixos.org/nix/nix-2.35.2/install
@@ -43,17 +23,9 @@ jobs:
           extra_nix_config: |
             extra-substituters = https://veridise-public.cachix.org
             extra-trusted-public-keys = veridise-public.cachix.org-1:FvpZ8GzAj1mmJA5PnO9UgKxC6CQdmPutuIKtEpGmeig=
-      - name: Build and test candidate
+      - name: Configure and generate headers
         run: |
-          if [[ '${{ matrix.target }}' == '.#docs' ]]; then
-            nix --option sandbox false --print-build-logs build --max-jobs 2 --cores 4 '${{ matrix.target }}'
-          else
-            nix --print-build-logs build --max-jobs 2 --cores 4 '${{ matrix.target }}'
-          fi
-      - name: Retain available test reports
-        if: always() && (matrix.target == '.#debugGCC' || matrix.target == '.#debugClangCov')
-        uses: actions/upload-artifact@v7
-        with:
-          name: '${{ matrix.name }}'
-          path: result/artifacts/**
-          if-no-files-found: ignore
+          nix develop .#debugClang --command cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DLLZK_BUILD_DEVTOOLS=ON -DLLZK_VERSION_OVERRIDE=3.0.0 -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+          nix develop .#debugClang --command cmake --build build --target llzk-headers -j4
+      - name: Analyze standalone shared verifier
+        run: nix develop .#debugClang --command clang-tidy -p build --header-filter='.*KnownTargetVerifier.h' --warnings-as-errors='*' include/llzk/Dialect/Shared/KnownTargetVerifier.h
