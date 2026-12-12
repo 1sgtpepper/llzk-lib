@@ -19,6 +19,7 @@
 #include "llzk/Dialect/Felt/IR/Types.h"
 #include "llzk/Dialect/Function/IR/Ops.h"
 #include "llzk/Dialect/Global/IR/Ops.h"
+#include "llzk/Dialect/POD/IR/Types.h"
 #include "llzk/Dialect/Polymorphic/IR/Ops.h"
 #include "llzk/Dialect/Polymorphic/IR/Types.h"
 #include "llzk/Dialect/Verif/IR/Ops.h"
@@ -26,12 +27,16 @@
 #include "llzk/Util/SymbolTableLLZK.h"
 #include "llzk/Util/TypeHelper.h"
 
+#include <mlir/AsmParser/AsmParser.h>
+#include <mlir/IR/AttrTypeSubElements.h>
 #include <mlir/IR/BuiltinOps.h>
 #include <mlir/IR/BuiltinTypes.h>
 #include <mlir/IR/Operation.h>
 
 #include <llvm/ADT/TypeSwitch.h>
 #include <llvm/Support/Debug.h>
+
+#include <algorithm>
 
 #define DEBUG_TYPE "llzk-symbol-helpers"
 
@@ -84,21 +89,19 @@ public:
   RootPathBuilder(RootSelector whichRoot, Operation *origin, ModuleOp *foundRoot)
       : _whichRoot(whichRoot), _origin(origin), _foundRoot(foundRoot) {}
 
-  /// Traverse ModuleOp ancestors of `from` and add their names to `path` until the (closest or
-  /// furthest, based on RootSelector argument) ModuleOp with the `LANG_ATTR_NAME` attribute is
-  /// reached. If a ModuleOp without a name is reached or a ModuleOp with the `LANG_ATTR_NAME`
-  /// attribute is never found, produce an error (referencing the `origin` Operation). The name
-  /// of the root module itself is not added to the path.
-  ///
-  /// Returns the module containing the LANG_ATTR_NAME attribute.
+  /// Collect module and template names into \p path while finding a module with
+  /// the LANG_ATTR_NAME attribute starting at \p from. CLOSEST stops before adding
+  /// that root's name. FURTHEST traverses all ancestors and includes named roots
+  /// and named modules above them, returning the outermost module with the
+  /// LANG_ATTR_NAME attribute. An unnamed module before finding a root, or the
+  /// absence of any root, produces an error at the origin operation.
   FailureOr<ModuleOp> collectPathToRoot(Operation *from, std::vector<FlatSymbolRefAttr> &path) {
     Operation *check = from;
     ModuleOp currRoot = nullptr;
     do {
       if (ModuleOp m = llvm::dyn_cast_if_present<ModuleOp>(check)) {
-        // We need this attribute restriction because some stages of parsing have
-        //  an extra module wrapping the top-level module from the input file.
-        // This module, even if it has a name, does not contribute to path names.
+        // Parsing may wrap the input in an extra module; llzk.lang identifies
+        // the program's lookup root independently of that wrapper.
         if (m->hasAttr(LANG_ATTR_NAME)) {
           if (_whichRoot == RootSelector::CLOSEST) {
             return m;
@@ -318,6 +321,51 @@ SymbolRefAttr appendLeafName(SymbolRefAttr orig, const Twine &newLeafSuffix) {
   }
 }
 
+FailureOr<SymbolRefAttr> getPathRelativeToAncestor(
+    SymbolOpInterface symbol, ModuleOp ancestor, llvm::function_ref<InFlightDiagnostic()> emitError
+) {
+  Operation *definition = symbol.getOperation();
+  if (definition == ancestor || !ancestor->isAncestor(definition)) {
+    if (emitError) {
+      auto diagnostic = emitError();
+      if (definition == ancestor) {
+        diagnostic << " cannot be named relative to itself; a strict descendant is required";
+        diagnostic.attachNote(ancestor.getLoc())
+            << "symbol and supplied module are the same operation";
+      } else {
+        diagnostic << " is not visible from module \""
+                   << ancestor.getSymName().value_or("<unnamed>") << '"';
+        diagnostic.attachNote(definition->getLoc())
+            << "symbol is defined outside the supplied module";
+        diagnostic.attachNote(ancestor.getLoc()) << "symbol path must start from this module";
+      }
+    }
+    return failure();
+  }
+  SmallVector<FlatSymbolRefAttr> path;
+  for (Operation *current = definition; current != ancestor; current = current->getParentOp()) {
+    if (current != definition && !current->hasTrait<OpTrait::SymbolTable>()) {
+      continue;
+    }
+    auto name = llzk::getSymbolName(current);
+    if (!name) {
+      if (emitError) {
+        auto diagnostic = emitError();
+        diagnostic << " cannot be named relative to module \""
+                   << ancestor.getSymName().value_or("<unnamed>")
+                   << "\" because an intervening symbol table is unnamed";
+        diagnostic.attachNote(current->getLoc())
+            << "unnamed symbol table prevents forming a symbol path";
+        diagnostic.attachNote(ancestor.getLoc()) << "symbol path must start from this module";
+      }
+      return failure();
+    }
+    path.push_back(FlatSymbolRefAttr::get(name));
+  }
+  std::reverse(path.begin(), path.end());
+  return asSymbolRefAttr(path);
+}
+
 FailureOr<ModuleOp> getRootModule(Operation *from) {
   std::vector<FlatSymbolRefAttr> path;
   return RootPathBuilder(RootSelector::CLOSEST, from, nullptr).collectPathToRoot(from, path);
@@ -394,6 +442,51 @@ getMainInstanceDef(SymbolTableCollection &symbolTable, Operation *lookupFrom) {
   }
 }
 
+FailureOr<SymbolLookupResult<StructDefOp>>
+getRootStructDef(SymbolTableCollection &tables, Operation *lookupFrom, StringRef symbolPath) {
+  symbolPath = symbolPath.trim();
+  if (symbolPath.empty()) {
+    return getMainInstanceDef(tables, lookupFrom);
+  }
+  std::string symbolText = symbolPath.str();
+  if (symbolText.front() != '@') {
+    symbolText.insert(symbolText.begin(), '@');
+  }
+  SymbolRefAttr symbol;
+  std::string parseError;
+  {
+    // Report parser details at the caller's location instead of the temporary buffer.
+    ScopedDiagnosticHandler handler(lookupFrom->getContext(), [&](Diagnostic &diagnostic) {
+      if (diagnostic.getSeverity() == DiagnosticSeverity::Error) {
+        parseError = diagnostic.str();
+      }
+      return success();
+    });
+    symbol = dyn_cast_or_null<SymbolRefAttr>(parseAttribute(symbolText, lookupFrom->getContext()));
+  }
+  if (!symbol) {
+    auto diagnostic = lookupFrom->emitError();
+    diagnostic << "invalid root struct symbol path '" << symbolPath << '\'';
+    if (!parseError.empty()) {
+      diagnostic << ": " << parseError;
+    }
+    return diagnostic;
+  }
+  auto found = lookupTopLevelSymbol(tables, symbol, lookupFrom, false);
+  if (failed(found)) {
+    return lookupFrom->emitError()
+           << "root struct symbol path '" << symbolPath << "' does not resolve to a symbol";
+  }
+  Operation *definition = found->get();
+  SymbolLookupResult<StructDefOp> root(std::move(*found));
+  if (!root) {
+    return lookupFrom->emitError()
+           << "root struct symbol path '" << symbolPath << "' references a '"
+           << definition->getName() << "'; expected a 'struct.def'";
+  }
+  return root;
+}
+
 FailureOr<TemplateOp> getConstResolutionTemplate(SymbolTableCollection &tables, Operation *origin) {
   if (auto contract = origin->getParentOfType<verif::ContractOp>()) {
     FailureOr<SymbolLookupResultUntyped> targetRes =
@@ -410,16 +503,22 @@ FailureOr<TemplateOp> getConstResolutionTemplate(SymbolTableCollection &tables, 
   return getParentOfType<TemplateOp>(origin);
 }
 
-LogicalResult
-verifyTemplateParamSymbol(SymbolTableCollection &tables, SymbolRefAttr symbol, Operation *origin) {
+namespace {
+
+/// Resolve a template argument to a binding in the applicable template or a constant global.
+/// Keep the lookup result alive while inspecting a global from an included module.
+FailureOr<SymbolLookupResultUntyped>
+resolveTemplateParamSymbol(SymbolTableCollection &tables, SymbolRefAttr symbol, Operation *origin) {
   if (symbol.getNestedReferences().empty()) {
     FailureOr<TemplateOp> parent = getConstResolutionTemplate(tables, origin);
     if (failed(parent)) {
       return failure();
     }
-    if (*parent &&
-        parent->getConstNamed<TemplateSymbolBindingOpInterface>(symbol.getRootReference())) {
-      return success();
+    if (*parent) {
+      if (auto binding =
+              parent->getConstNamed<TemplateSymbolBindingOpInterface>(symbol.getRootReference())) {
+        return SymbolLookupResultUntyped(binding.getOperation());
+      }
     }
   }
 
@@ -436,7 +535,114 @@ verifyTemplateParamSymbol(SymbolTableCollection &tables, SymbolRefAttr symbol, O
     return origin->emitOpError() << "template argument '" << symbol
                                  << "' refers to a global that is not marked as 'const'";
   }
+  return std::move(*lookupRes);
+}
+
+/// Check a resolved template symbol's role, type, and field against a parameter restriction.
+/// The caller keeps the lookup result alive through inspection and diagnostic construction.
+LogicalResult verifyResolvedTemplateParamSymbolCompatibility(
+    Operation *origin, SymbolRefAttr value, TemplateParamOp targetParam, Operation *symbolDef
+) {
+  std::optional<Type> declaredType = targetParam.getTypeOpt();
+  if (!declaredType) {
+    return success();
+  }
+  // Fielded symbols refine a fieldless felt restriction during specialization.
+  // Other resolved symbol restrictions retain ordinary type unification.
+  auto compatibleType = [&declaredType](Type type) {
+    auto feltRestriction = dyn_cast<FeltType>(*declaredType);
+    return (feltRestriction && !feltRestriction.hasField() && isa<FeltType>(type)) ||
+           typesUnify(type, *declaredType);
+  };
+  bool compatible = false;
+  if (auto binding = llvm::dyn_cast<TemplateSymbolBindingOpInterface>(symbolDef)) {
+    std::optional<Type> bindingType = binding.getTypeOpt();
+    // A poly.expr is a value even if its result has a type-variable type.
+    bool typeBinding = bindingType && llvm::isa<TemplateParamOp>(symbolDef) &&
+                       llvm::isa<TypeVarType>(*bindingType);
+    compatible = !bindingType || (typeBinding == llvm::isa<TypeVarType>(*declaredType) &&
+                                  compatibleType(*bindingType));
+  } else {
+    auto global = llvm::cast<GlobalDefOp>(symbolDef);
+    compatible = !llvm::isa<TypeVarType>(*declaredType) && compatibleType(global.getType());
+  }
+  if (!compatible) {
+    auto diag = origin->emitOpError().append(
+        "instantiation argument '", value, "' is not compatible with parameter \"@",
+        targetParam.getName(), "\" type restriction ", *declaredType
+    );
+    diag.attachNote(symbolDef->getLoc()).append("instantiation argument symbol defined here");
+    diag.attachNote(targetParam.getLoc()).append("parameter restriction declared here");
+    return diag;
+  }
   return success();
+}
+
+} // namespace
+
+FailureOr<Type> refineTemplateFeltType(
+    Type type, TemplateOp source, ArrayRef<Attribute> arguments, Operation *origin
+) {
+  if (!source || arguments.size() != llvm::range_size(source.getConstOps<TemplateParamOp>())) {
+    return type;
+  }
+  FeltType fieldType;
+  if (Attribute saved = source->getAttr(TEMPLATE_FELT_TYPE_ATTR)) {
+    auto savedType = dyn_cast<TypeAttr>(saved);
+    fieldType = savedType ? dyn_cast<FeltType>(savedType.getValue()) : FeltType();
+    if (!fieldType || !fieldType.hasField()) {
+      return origin->emitError("invalid specialized template felt type: ") << saved;
+    }
+  }
+  SymbolTableCollection tables;
+  for (auto [parameter, argument] :
+       llvm::zip_equal(source.getConstOps<TemplateParamOp>(), arguments)) {
+    auto declared = dyn_cast_if_present<FeltType>(parameter.getTypeOpt().value_or(Type()));
+    if (parameter.getTypeOpt() && (!declared || declared.hasField())) {
+      continue;
+    }
+    Type valueType;
+    if (auto value = dyn_cast_or_null<TypedAttr>(argument)) {
+      valueType = value.getType();
+    } else if (auto symbol = dyn_cast_or_null<SymbolRefAttr>(argument)) {
+      auto definition = resolveTemplateParamSymbol(tables, symbol, origin);
+      if (failed(definition)) {
+        return failure();
+      }
+      if (auto binding = dyn_cast<TemplateSymbolBindingOpInterface>(definition->get())) {
+        valueType = binding.getTypeOpt().value_or(Type());
+      } else {
+        valueType = cast<GlobalDefOp>(definition->get()).getType();
+      }
+    }
+    auto feltType = dyn_cast_if_present<FeltType>(valueType);
+    if (!feltType || !feltType.hasField()) {
+      continue;
+    }
+    if (fieldType && fieldType != feltType) {
+      return origin->emitError("conflicting fields for fieldless felt parameters: ")
+             << fieldType << " and " << feltType;
+    }
+    fieldType = feltType;
+  }
+  if (!fieldType) {
+    return type;
+  }
+  AttrTypeReplacer replacer;
+  // A fieldless value argument acquires its receiving parameter's field, which
+  // can differ from this template's default field.
+  replacer.addReplacement([](FeltConstAttr value) {
+    return std::make_pair(Attribute(value), WalkResult::skip());
+  });
+  replacer.addReplacement([fieldType](FeltType current) -> Type {
+    return current.hasField() ? current : fieldType;
+  });
+  return replacer.replace(type);
+}
+
+LogicalResult
+verifyTemplateParamSymbol(SymbolTableCollection &tables, SymbolRefAttr symbol, Operation *origin) {
+  return resolveTemplateParamSymbol(tables, symbol, origin);
 }
 
 LogicalResult verifyTemplateParamValueCompatibility(
@@ -463,48 +669,14 @@ LogicalResult verifyTemplateParamValueCompatibility(
 
   if (auto symbol = llvm::dyn_cast<SymbolRefAttr>(value)) {
     SymbolTableCollection tables;
-    if (failed(verifyTemplateParamSymbol(tables, symbol, origin))) {
+    FailureOr<SymbolLookupResultUntyped> symbolRes =
+        resolveTemplateParamSymbol(tables, symbol, origin);
+    if (failed(symbolRes)) {
       return failure();
     }
-    if (!declaredType) {
-      return success();
-    }
-    bool resolvedLocal = false;
-    bool compatible = false;
-    if (symbol.getNestedReferences().empty()) {
-      FailureOr<TemplateOp> parentTemplate = getConstResolutionTemplate(tables, origin);
-      if (failed(parentTemplate)) {
-        return failure();
-      }
-      if (*parentTemplate) {
-        auto binding = parentTemplate->getConstNamed<TemplateSymbolBindingOpInterface>(
-            symbol.getRootReference()
-        );
-        if (binding) {
-          resolvedLocal = true;
-          compatible = !binding.getTypeOpt() || typesUnify(*binding.getTypeOpt(), *declaredType);
-        }
-      }
-    }
-    // `verifyTemplateParamSymbol` establishes that this is a constant global, but the global's
-    // type is not otherwise constrained when the parameter is absent from the callee signature.
-    // Resolve it here to enforce the explicit template parameter restriction.
-    if (!resolvedLocal) {
-      FailureOr<SymbolLookupResultUntyped> lookupRes = lookupTopLevelSymbol(tables, symbol, origin);
-      if (failed(lookupRes)) {
-        return failure();
-      }
-      auto global = llvm::cast<GlobalDefOp>(lookupRes->get());
-      assert(global.isConstant() && "already verified by verifyTemplateParamSymbol");
-      compatible = typesUnify(global.getType(), *declaredType);
-    }
-    if (!compatible) {
-      return origin->emitOpError().append(
-          "instantiation value '", value, "' is not compatible with parameter \"@",
-          targetParam.getName(), "\" type restriction ", *declaredType
-      );
-    }
-    return success();
+    return verifyResolvedTemplateParamSymbolCompatibility(
+        origin, symbol, targetParam, symbolRes->get()
+    );
   }
 
   if (!declaredType) {
@@ -524,7 +696,7 @@ LogicalResult verifyTemplateParamValueCompatibility(
   }
   if (!compatible) {
     return origin->emitOpError().append(
-        "instantiation value '", value, "' is not compatible with parameter \"@",
+        "instantiation argument '", value, "' is not compatible with parameter \"@",
         targetParam.getName(), "\" type restriction ", *declaredType
     );
   }
@@ -565,7 +737,7 @@ LogicalResult verifyTemplateParamsMatchInferred(
     // that become equal after instantiating an enclosing template, so defer validation.
     if (it != unifications.end() && it->second && !typeParamsUnify({attr}, {it->second})) {
       return origin->emitOpError().append(
-          "template instantiation value '", attr, "' for parameter \"@", paramOp.getName(),
+          "template instantiation argument '", attr, "' for parameter \"@", paramOp.getName(),
           "\" conflicts with value '", it->second, "' inferred from function type signature"
       );
     }
@@ -664,6 +836,37 @@ verifyStructTypeResolution(SymbolTableCollection &tables, StructType ty, Operati
   }
   // If there are any SymbolRefAttr parameters on the StructType, ensure those refs are valid.
   if (ArrayAttr tyParams = ty.getParams()) {
+    if (TemplateOp parent = getParentOfType<TemplateOp>(defForType.getOperation())) {
+      for (auto [targetParam, value] :
+           llvm::zip_equal(parent.getConstOps<TemplateParamOp>(), tyParams.getValue())) {
+        std::optional<Type> restriction = targetParam.getTypeOpt();
+        auto symbol = llvm::dyn_cast<SymbolRefAttr>(value);
+        if (!restriction || !symbol) {
+          continue;
+        }
+        auto symbolRes = resolveTemplateParamSymbol(tables, symbol, origin);
+        if (failed(symbolRes)) {
+          return failure();
+        }
+        if (auto binding = llvm::dyn_cast<TemplateSymbolBindingOpInterface>(symbolRes->get())) {
+          std::optional<Type> sourceType = binding.getTypeOpt();
+          // Local numeric bindings reach normalizeTypedArguments after evaluation. Keep value-
+          // dependent conversion errors there; globals and same-kind felt fields stay strict.
+          if (sourceType &&
+              ((llvm::isa<IndexType>(*restriction) &&
+                (llvm::isa<FeltType>(*sourceType) || sourceType->isSignlessInteger(1))) ||
+               (llvm::isa<IndexType>(*sourceType) &&
+                (llvm::isa<FeltType>(*restriction) || restriction->isSignlessInteger(1))))) {
+            continue;
+          }
+        }
+        if (failed(verifyResolvedTemplateParamSymbolCompatibility(
+                origin, symbol, targetParam, symbolRes->get()
+            ))) {
+          return failure();
+        }
+      }
+    }
     if (failed(verifyParamsOfType(tables, tyParams.getValue(), ty, origin))) {
       return failure(); // verifyParamsOfType() already emits a sufficient error message
     }
@@ -682,6 +885,13 @@ LogicalResult verifyTypeResolution(SymbolTableCollection &tables, Operation *ori
       return failure();
     }
     return verifyTypeResolution(tables, origin, aTy.getElementType());
+  } else if (auto pTy = llvm::dyn_cast<pod::PodType>(ty)) {
+    for (pod::RecordAttr record : pTy.getRecords()) {
+      if (failed(verifyTypeResolution(tables, origin, record.getType()))) {
+        return failure();
+      }
+    }
+    return success();
   } else if (TypeVarType vTy = llvm::dyn_cast<TypeVarType>(ty)) {
     // Unlike other type parameters, a type variable may only name a parameter
     // of the enclosing template; it cannot resolve to a global.
@@ -690,8 +900,21 @@ LogicalResult verifyTypeResolution(SymbolTableCollection &tables, Operation *ori
       return failure();
     }
     TemplateOp templateOp = *parent;
-    if (templateOp && templateOp.getConstNamed<TemplateParamOp>(vTy.getNameRef())) {
-      return success();
+    if (templateOp) {
+      if (auto param = templateOp.getConstNamed<TemplateParamOp>(vTy.getNameRef())) {
+        // Untyped parameters may still bind a type when their template is instantiated.
+        if (auto restriction = param.getTypeOpt();
+            restriction && !llvm::isa<TypeVarType>(*restriction)) {
+          return origin->emitError()
+              .append(
+                  "type variable ", vTy, " cannot reference parameter \"@", param.getName(),
+                  "\" with value type ", *restriction
+              )
+              .attachNote(param.getLoc())
+              .append("parameter declared here");
+        }
+        return success();
+      }
     }
     return origin->emitError() << "type variable " << vTy
                                << " must reference a parameter of its enclosing " << '\''

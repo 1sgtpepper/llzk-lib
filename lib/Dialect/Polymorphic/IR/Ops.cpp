@@ -41,11 +41,19 @@ FailureOr<TemplateOp> verifyInTemplate(Operation *op) {
                            << "' ancestor";
 }
 
-/// Verify the optional transform-carried name pattern against current parameters.
+/// Verify optional transform-carried field and name metadata.
 ///
 /// The pattern is generic discardable metadata, so this owner boundary is the one place that
 /// prevents malformed cardinality or element types from reaching refinement passes.
 LogicalResult TemplateOp::verify() {
+  if (Attribute rawType = (*this)->getDiscardableAttr(TEMPLATE_FELT_TYPE_ATTR)) {
+    auto type = llvm::dyn_cast<TypeAttr>(rawType);
+    auto feltType = type ? llvm::dyn_cast<felt::FeltType>(type.getValue()) : felt::FeltType();
+    if (!feltType || !feltType.hasField()) {
+      return emitOpError() << "expected '" << TEMPLATE_FELT_TYPE_ATTR
+                           << "' to be a TypeAttr containing a fielded felt type";
+    }
+  }
   Attribute rawPattern = (*this)->getDiscardableAttr(TEMPLATE_NAME_PATTERN_ATTR);
   if (!rawPattern) {
     return success();
@@ -93,16 +101,16 @@ LogicalResult checkForNameConflict(SymbolTableCollection &tables, SymbolOpInterf
 
 } // namespace
 
-LogicalResult TemplateParamOp::verifySymbolUses(SymbolTableCollection &tables) {
-  return checkForNameConflict(tables, *this);
+LogicalResult TemplateParamOp::verifySymbolUses(SymbolTableCollection &symbolTables) {
+  return checkForNameConflict(symbolTables, *this);
 }
 
 //===------------------------------------------------------------------===//
 // TemplateExprOp
 //===------------------------------------------------------------------===//
 
-LogicalResult TemplateExprOp::verifySymbolUses(SymbolTableCollection &tables) {
-  if (failed(checkForNameConflict(tables, *this))) {
+LogicalResult TemplateExprOp::verifySymbolUses(SymbolTableCollection &symbolTables) {
+  if (failed(checkForNameConflict(symbolTables, *this))) {
     return failure(); // checkForNameConflict() already emits a sufficient error message
   }
   // Ensure no symbol used within the initializer region is defined via a `TemplateExprOp`.
@@ -184,21 +192,30 @@ LogicalResult TemplateExprOp::verifyRegions() {
 }
 
 Type TemplateExprOp::getType() {
-  Region &region = getInitializerRegion();
-  assert(region.hasOneBlock() && "per `verifyRegions()`");
-  YieldOp yieldOp = llvm::dyn_cast<YieldOp>(region.back().getTerminator());
-  assert(yieldOp && "per `verifyRegions()`");
-  return yieldOp.getVal().getType();
+  std::optional<Type> type = getTypeOpt();
+  assert(type && "per `verifyRegions()`");
+  return *type;
 }
 
-std::optional<Type> TemplateExprOp::getTypeOpt() { return getType(); }
+std::optional<Type> TemplateExprOp::getTypeOpt() {
+  // A symbol user may be verified before this expression's initializer region is verified.
+  Region &region = getInitializerRegion();
+  if (!region.hasOneBlock() || region.front().empty()) {
+    return std::nullopt;
+  }
+  auto yieldOp = llvm::dyn_cast<YieldOp>(region.front().back());
+  if (!yieldOp || yieldOp->getNumOperands() != 1) {
+    return std::nullopt;
+  }
+  return yieldOp.getVal().getType();
+}
 
 //===------------------------------------------------------------------===//
 // ConstReadOp
 //===------------------------------------------------------------------===//
 
-LogicalResult ConstReadOp::verifySymbolUses(SymbolTableCollection &tables) {
-  FailureOr<TemplateOp> getParentRes = getConstResolutionTemplate(tables, *this);
+LogicalResult ConstReadOp::verifySymbolUses(SymbolTableCollection &symbolTables) {
+  FailureOr<TemplateOp> getParentRes = getConstResolutionTemplate(symbolTables, *this);
   if (failed(getParentRes)) {
     return failure(); // getConstResolutionTemplate() failure cases emit a sufficient error message
   }
@@ -232,7 +249,7 @@ LogicalResult ConstReadOp::verifySymbolUses(SymbolTableCollection &tables) {
   }
 
   // Ensure any SymbolRef used in the type are valid
-  return verifyTypeResolution(tables, *this, getType());
+  return verifyTypeResolution(symbolTables, *this, getType());
 }
 
 //===------------------------------------------------------------------===//

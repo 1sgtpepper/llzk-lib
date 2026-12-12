@@ -1,0 +1,64 @@
+// RUN: llzk-opt -llzk-flatten=cleanup=disabled %s | FileCheck %s
+
+// Both body substitution and template-expression evaluation promote IntegerAttr bindings to
+// felt literals. Keep their signedness after helper extraction. Wide mathematical values use
+// FeltConstAttr; integer template parameters retain the existing index/i1 restrictions.
+module attributes {llzk.lang} {
+  poly.template @IntegerValues {
+    poly.param @N : !felt.type<"babybear">
+    poly.expr @Copy {
+      %n = poly.read_const @N : !felt.type<"babybear">
+      poly.yield %n : !felt.type<"babybear">
+    }
+    function.def @values() -> (!felt.type<"babybear">, !felt.type<"babybear">) {
+      %direct = poly.read_const @N : !felt.type<"babybear">
+      %expr = poly.read_const @Copy : !felt.type<"babybear">
+      function.return %direct, %expr : !felt.type<"babybear">, !felt.type<"babybear">
+    }
+  }
+  function.def @main() {
+    %negative:2 = function.call @IntegerValues::@values<[-3]>() : () -> (!felt.type<"babybear">, !felt.type<"babybear">)
+    %wide:2 = function.call @IntegerValues::@values<[#felt<const -18446744073709551617 : !felt.type<"babybear">>]>() : () -> (!felt.type<"babybear">, !felt.type<"babybear">)
+    %unsigned:2 = function.call @IntegerValues::@values<[255 : ui8]>() : () -> (!felt.type<"babybear">, !felt.type<"babybear">)
+    %boolean:2 = function.call @IntegerValues::@values<[true]>() : () -> (!felt.type<"babybear">, !felt.type<"babybear">)
+    function.return
+  }
+}
+
+// CHECK-LABEL: module attributes {llzk.lang} {
+// CHECK-NEXT:    function.def @"IntegerValues_-3_values"() -> (!felt.type<"babybear">, !felt.type<"babybear">) {
+// CHECK-NEXT:      %[[VAL_0:[0-9a-zA-Z_.-]+]] = felt.const  2013265918 : <"babybear">
+// CHECK-NEXT:      function.return %[[VAL_0]], %[[VAL_0]] : !felt.type<"babybear">, !felt.type<"babybear">
+// CHECK-NEXT:    }
+// CHECK-NEXT:    function.def @"IntegerValues_f<-18446744073709551617:8:babybear>_values"() -> (!felt.type<"babybear">, !felt.type<"babybear">) {
+// CHECK-NEXT:      %[[VAL_1:[0-9a-zA-Z_.-]+]] = felt.const  841097757 : <"babybear">
+// CHECK-NEXT:      function.return %[[VAL_1]], %[[VAL_1]] : !felt.type<"babybear">, !felt.type<"babybear">
+// CHECK-NEXT:    }
+// CHECK-NEXT:    function.def @IntegerValues_255_values() -> (!felt.type<"babybear">, !felt.type<"babybear">) {
+// CHECK-NEXT:      %[[VAL_2:[0-9a-zA-Z_.-]+]] = felt.const  255 : <"babybear">
+// CHECK-NEXT:      function.return %[[VAL_2]], %[[VAL_2]] : !felt.type<"babybear">, !felt.type<"babybear">
+// CHECK-NEXT:    }
+// CHECK-NEXT:    function.def @IntegerValues_1_values() -> (!felt.type<"babybear">, !felt.type<"babybear">) {
+// CHECK-NEXT:      %[[VAL_3:[0-9a-zA-Z_.-]+]] = felt.const  1 : <"babybear">
+// CHECK-NEXT:      function.return %[[VAL_3]], %[[VAL_3]] : !felt.type<"babybear">, !felt.type<"babybear">
+// CHECK-NEXT:    }
+// CHECK-NEXT:    poly.template @IntegerValues {
+// CHECK-NEXT:      poly.param @N : !felt.type<"babybear">
+// CHECK-NEXT:      poly.expr @Copy {
+// CHECK-NEXT:        %[[VAL_4:[0-9a-zA-Z_.-]+]] = poly.read_const @N : !felt.type<"babybear">
+// CHECK-NEXT:        poly.yield %[[VAL_4]] : !felt.type<"babybear">
+// CHECK-NEXT:      }
+// CHECK-NEXT:      function.def @values() -> (!felt.type<"babybear">, !felt.type<"babybear">) {
+// CHECK-NEXT:        %[[VAL_5:[0-9a-zA-Z_.-]+]] = poly.read_const @N : !felt.type<"babybear">
+// CHECK-NEXT:        %[[VAL_6:[0-9a-zA-Z_.-]+]] = poly.read_const @Copy : !felt.type<"babybear">
+// CHECK-NEXT:        function.return %[[VAL_5]], %[[VAL_6]] : !felt.type<"babybear">, !felt.type<"babybear">
+// CHECK-NEXT:      }
+// CHECK-NEXT:    }
+// CHECK-NEXT:    function.def @main() {
+// CHECK-NEXT:      %[[VAL_7:[0-9a-zA-Z_.-]+]]:2 = function.call @"IntegerValues_-3_values"() : () -> (!felt.type<"babybear">, !felt.type<"babybear">)
+// CHECK-NEXT:      %[[VAL_8:[0-9a-zA-Z_.-]+]]:2 = function.call @"IntegerValues_f<-18446744073709551617:8:babybear>_values"() : () -> (!felt.type<"babybear">, !felt.type<"babybear">)
+// CHECK-NEXT:      %[[VAL_9:[0-9a-zA-Z_.-]+]]:2 = function.call @IntegerValues_255_values() : () -> (!felt.type<"babybear">, !felt.type<"babybear">)
+// CHECK-NEXT:      %[[VAL_10:[0-9a-zA-Z_.-]+]]:2 = function.call @IntegerValues_1_values() : () -> (!felt.type<"babybear">, !felt.type<"babybear">)
+// CHECK-NEXT:      function.return
+// CHECK-NEXT:    }
+// CHECK-NEXT:  }
