@@ -1,0 +1,53 @@
+name: Feedback validation
+on:
+  push:
+    branches: [codex/feedback-validation-llzk765-20261212]
+permissions:
+  contents: read
+jobs:
+  validate:
+    if: github.repository == '1sgtpepper/llzk-lib' && github.ref == 'refs/heads/codex/feedback-validation-llzk765-20261212'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: GCC ASan UBSan
+            target: '.#debugGCC'
+          - name: Clang ASan UBSan coverage
+            target: '.#debugClangCov'
+          - name: Documentation
+            target: '.#docs'
+    name: '${{ matrix.name }}'
+    steps:
+      - name: Checkout exact candidate
+        uses: actions/checkout@v6
+        with:
+          ref: edd3d4e8e582684744809f3e07adda8ee7b62cef
+          persist-credentials: false
+      - name: Verify candidate
+        run: |
+          test "$(git rev-parse HEAD)" = edd3d4e8e582684744809f3e07adda8ee7b62cef
+          test -z "$(git status --porcelain)"
+      - uses: cachix/install-nix-action@v31
+        with:
+          install_url: https://releases.nixos.org/nix/nix-2.35.2/install
+          github_access_token: '${{ secrets.GITHUB_TOKEN }}'
+          extra_nix_config: |
+            extra-substituters = https://veridise-public.cachix.org
+            extra-trusted-public-keys = veridise-public.cachix.org-1:FvpZ8GzAj1mmJA5PnO9UgKxC6CQdmPutuIKtEpGmeig=
+      - name: Build and test candidate
+        run: |
+          if [[ '${{ matrix.target }}' == '.#docs' ]]; then
+            nix --option sandbox false --print-build-logs build --max-jobs 2 --cores 4 '${{ matrix.target }}'
+          else
+            nix --print-build-logs build --max-jobs 2 --cores 4 '${{ matrix.target }}'
+          fi
+      - name: Retain available test reports
+        if: always() && (matrix.target == '.#debugGCC' || matrix.target == '.#debugClangCov')
+        uses: actions/upload-artifact@v7
+        with:
+          name: '${{ matrix.name }}'
+          path: result/artifacts/**
+          if-no-files-found: ignore
